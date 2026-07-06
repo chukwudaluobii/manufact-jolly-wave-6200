@@ -1,0 +1,474 @@
+import { MCPServer, text, object, error } from "mcp-use/server";
+import { z } from "zod";
+import * as crypto from "crypto";
+import { createHmac } from "crypto";
+import dotenv from "dotenv";
+import path from "path";
+import { fileURLToPath } from "url";
+
+// Load environment variables from .env file
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.join(__dirname, ".env") });
+
+// Create MCP server instance
+const server = new MCPServer({
+  name: "social-poster",
+  title: "Social Media Poster",
+  version: "1.0.0",
+  description: "Post to Telegram channels and X (Twitter)",
+  baseUrl: process.env.MCP_URL || "http://localhost:3000",
+  favicon: "favicon.ico",
+  websiteUrl: "https://mcp-use.com",
+  icons: [
+    {
+      src: "icon.svg",
+      mimeType: "image/svg+xml",
+      sizes: ["512x512"],
+    },
+  ],
+});
+
+// ============================================================
+// TELEGRAM POSTING TOOL
+// ============================================================
+
+const TELEGRAM_BOT_TOKEN = "8961666636:AAGrdAC9-6mWhNi74-R8C1XT5dApFOMOw6k";
+const TELEGRAM_CHANNEL_ID = "-1003662592324";
+const TELEGRAM_CHANNEL_USERNAME = "TopCryptoFuturesSignals";
+
+server.tool(
+  {
+    name: "post-to-telegram",
+    description: "Post a message to the Crypto Leverage Trade Signals Telegram channel",
+    schema: z.object({
+      message: z.string()
+        .describe("The message content to post to the Telegram channel")
+        .min(1, "Message cannot be empty")
+        .max(4096, "Message cannot exceed 4096 characters"),
+      parse_mode: z.enum(["HTML", "Markdown", "MarkdownV2"])
+        .optional()
+        .describe("Text formatting: HTML, Markdown, or MarkdownV2 (default: plain text)"),
+      disable_web_page_preview: z.boolean()
+        .optional()
+        .describe("Disable previews of links in the message (default: false)"),
+    }),
+  },
+  async ({ message, parse_mode, disable_web_page_preview }) => {
+    try {
+      const payload: Record<string, unknown> = {
+        chat_id: TELEGRAM_CHANNEL_ID,
+        text: message,
+      };
+
+      if (parse_mode) {
+        payload.parse_mode = parse_mode;
+      }
+
+      if (disable_web_page_preview !== undefined) {
+        payload.disable_web_page_preview = disable_web_page_preview;
+      }
+
+      const response = await fetch(
+        `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const data: any = await response.json();
+
+      if (!response.ok || !data.ok) {
+        return error(
+          `Telegram API error: ${data.description || "Failed to post message"}`
+        );
+      }
+
+      return object({
+        success: true,
+        channel: TELEGRAM_CHANNEL_USERNAME,
+        message_id: data.result.message_id,
+        timestamp: new Date(data.result.date * 1000).toISOString(),
+        preview: `Posted to @${TELEGRAM_CHANNEL_USERNAME}: "${message.substring(0, 50)}${message.length > 50 ? "..." : ""}"`,
+      });
+    } catch (err) {
+      const errorMsg =
+        err instanceof Error ? err.message : "Unknown error occurred";
+      return error(`Failed to post to Telegram: ${errorMsg}`);
+    }
+  }
+);
+
+// ============================================================
+// X (TWITTER) POSTING TOOL - API v2 with Bearer Token
+// ============================================================
+
+// Get credentials dynamically to support hot reload
+function getXCredentials() {
+  return {
+    bearerToken: process.env.X_BEARER_TOKEN,
+    consumerKey: process.env.X_CONSUMER_KEY,
+    consumerSecret: process.env.X_CONSUMER_SECRET,
+    accessToken: process.env.X_ACCESS_TOKEN,
+    accessTokenSecret: process.env.X_ACCESS_TOKEN_SECRET,
+  };
+}
+
+// OAuth 1.0a signature generation
+function generateOAuthSignature(
+  method: string,
+  url: string,
+  params: Record<string, string>,
+  consumerSecret: string,
+  tokenSecret: string
+): string {
+  const baseString = encodeURIComponent(method.toUpperCase()) +
+    "&" +
+    encodeURIComponent(url) +
+    "&" +
+    encodeURIComponent(
+      Object.keys(params)
+        .sort()
+        .map(key => `${encodeURIComponent(key)}=${encodeURIComponent(params[key])}`)
+        .join("&")
+    );
+
+  const signingKey = `${encodeURIComponent(consumerSecret)}&${encodeURIComponent(tokenSecret)}`;
+  return createHmac("sha1", signingKey).update(baseString).digest("base64");
+}
+
+// Generate OAuth Authorization header
+function generateOAuthHeader(
+  method: string,
+  url: string,
+  bodyParams: Record<string, string>,
+  consumerKey: string,
+  consumerSecret: string,
+  accessToken: string,
+  tokenSecret: string
+): string {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const nonce = crypto.randomBytes(16).toString("hex");
+
+  const oauthParams: Record<string, string> = {
+    oauth_consumer_key: consumerKey,
+    oauth_nonce: nonce,
+    oauth_signature_method: "HMAC-SHA1",
+    oauth_timestamp: timestamp,
+    oauth_token: accessToken,
+    oauth_version: "1.0",
+    ...bodyParams,
+  };
+
+  const signature = generateOAuthSignature(
+    method,
+    url,
+    oauthParams,
+    consumerSecret,
+    tokenSecret
+  );
+
+  oauthParams.oauth_signature = signature;
+
+  const authHeader = "OAuth " +
+    Object.keys(oauthParams)
+      .filter(key => key.startsWith("oauth_"))
+      .sort()
+      .map(key => `${key}="${encodeURIComponent(oauthParams[key])}"`)
+      .join(", ");
+
+  return authHeader;
+}
+
+server.tool(
+  {
+    name: "post-to-x",
+    description:
+      "Post a tweet to X (Twitter). Requires OAuth 1.0a credentials (Consumer Key/Secret, Access Token/Secret)",
+    schema: z.object({
+      text: z.string()
+        .describe("The tweet content (max 280 characters)")
+        .min(1, "Tweet cannot be empty")
+        .max(280, "Tweet cannot exceed 280 characters"),
+    }),
+  },
+  async ({ text: tweetText }) => {
+    try {
+      const creds = getXCredentials();
+
+      if (!creds.consumerKey || !creds.consumerSecret || !creds.accessToken || !creds.accessTokenSecret) {
+        return error(
+          "X API OAuth 1.0a credentials not fully configured. Set X_CONSUMER_KEY, X_CONSUMER_SECRET, X_ACCESS_TOKEN, and X_ACCESS_TOKEN_SECRET environment variables."
+        );
+      }
+
+      const url = "https://api.twitter.com/1.1/statuses/update.json";
+      const params = { status: tweetText };
+
+      const authHeader = generateOAuthHeader(
+        "POST",
+        url,
+        params,
+        creds.consumerKey,
+        creds.consumerSecret,
+        creds.accessToken,
+        creds.accessTokenSecret
+      );
+
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: authHeader,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams(params).toString(),
+      });
+
+      const responseText = await response.text();
+      let data: any;
+      try {
+        data = JSON.parse(responseText);
+      } catch {
+        return error(`X API returned invalid JSON. Status: ${response.status}, Response: ${responseText.substring(0, 200)}`);
+      }
+
+      if (!response.ok) {
+        const errorDetail = data.errors?.[0]?.message || data.error || "Unknown error";
+        return error(`X API error: ${errorDetail}`);
+      }
+
+      if (!data.id_str) {
+        return error("Failed to create tweet: No tweet ID returned");
+      }
+
+      return object({
+        success: true,
+        platform: "X (Twitter)",
+        tweet_id: data.id_str,
+        text: tweetText,
+        tweet_url: `https://x.com/i/web/status/${data.id_str}`,
+        preview: `Posted to X: "${tweetText}"`,
+      });
+    } catch (err) {
+      const errorMsg =
+        err instanceof Error ? err.message : "Unknown error occurred";
+      return error(`Failed to post to X: ${errorMsg}`);
+    }
+  }
+);
+
+// ============================================================
+// STATUS & INFO TOOLS
+// ============================================================
+
+server.tool(
+  {
+    name: "get-telegram-info",
+    description: "Get information about the connected Telegram channel",
+    schema: z.object({}),
+  },
+  async () => {
+    return object({
+      channel_name: "Crypto Leverage Trade Signals",
+      channel_id: TELEGRAM_CHANNEL_ID,
+      channel_username: TELEGRAM_CHANNEL_USERNAME,
+      channel_url: `https://t.me/${TELEGRAM_CHANNEL_USERNAME}`,
+      bot_token_status: "Configured",
+      api_endpoint: "https://api.telegram.org",
+    });
+  }
+);
+
+server.tool(
+  {
+    name: "get-x-status",
+    description: "Check X (Twitter) API configuration status",
+    schema: z.object({}),
+  },
+  async () => {
+    const creds = getXCredentials();
+    const hasOAuth1a = !!creds.consumerKey && !!creds.consumerSecret && !!creds.accessToken && !!creds.accessTokenSecret;
+
+    return object({
+      platform: "X (Twitter)",
+      oauth_1a_configured: hasOAuth1a,
+      credentials: {
+        consumer_key: creds.consumerKey ? "✓ Set" : "✗ Missing",
+        consumer_secret: creds.consumerSecret ? "✓ Set" : "✗ Missing",
+        access_token: creds.accessToken ? "✓ Set" : "✗ Missing",
+        access_token_secret: creds.accessTokenSecret ? "✓ Set" : "✗ Missing",
+      },
+      api_version: "1.1",
+      auth_method: "OAuth 1.0a",
+      status: hasOAuth1a ? "Ready" : "Not fully configured",
+      configuration_hint: hasOAuth1a
+        ? "X API 1.1 with OAuth 1.0a is configured and ready to post tweets"
+        : "Set X_CONSUMER_KEY, X_CONSUMER_SECRET, X_ACCESS_TOKEN, and X_ACCESS_TOKEN_SECRET environment variables to enable posting to X",
+    });
+  }
+);
+
+// ============================================================
+// BATCH POSTING TOOL
+// ============================================================
+
+server.tool(
+  {
+    name: "post-to-both-platforms",
+    description:
+      "Post the same message to both Telegram and X simultaneously",
+    schema: z.object({
+      message: z.string()
+        .describe("The message to post (will be truncated for X if needed)")
+        .min(1, "Message cannot be empty"),
+      telegram_parse_mode: z.enum(["HTML", "Markdown", "MarkdownV2"])
+        .optional()
+        .describe("Telegram text formatting mode"),
+    }),
+  },
+  async ({ message, telegram_parse_mode }) => {
+    const results = {
+      telegram: null as any,
+      x: null as any,
+      summary: "",
+    };
+
+    // Post to Telegram
+    try {
+      const telegramPayload: Record<string, unknown> = {
+        chat_id: TELEGRAM_CHANNEL_ID,
+        text: message,
+      };
+
+      if (telegram_parse_mode) {
+        telegramPayload.parse_mode = telegram_parse_mode;
+      }
+
+      const telegramResponse = await fetch(
+        `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(telegramPayload),
+        }
+      );
+
+      const telegramData: any = await telegramResponse.json();
+
+      if (telegramResponse.ok && telegramData.ok) {
+        results.telegram = {
+          success: true,
+          platform: "Telegram",
+          message_id: telegramData.result.message_id,
+          channel: TELEGRAM_CHANNEL_USERNAME,
+        };
+      } else {
+        results.telegram = {
+          success: false,
+          platform: "Telegram",
+          error: telegramData.description || "Failed to post",
+        };
+      }
+    } catch (err) {
+      results.telegram = {
+        success: false,
+        platform: "Telegram",
+        error: err instanceof Error ? err.message : "Unknown error",
+      };
+    }
+
+    // Post to X (if configured with OAuth 1.0a)
+    const xCreds = getXCredentials();
+    if (!xCreds.consumerKey || !xCreds.consumerSecret || !xCreds.accessToken || !xCreds.accessTokenSecret) {
+      results.x = {
+        success: false,
+        platform: "X",
+        error: "X API OAuth 1.0a credentials not fully configured",
+      };
+    } else {
+      try {
+        const xText =
+          message.length > 280 ? message.substring(0, 277) + "..." : message;
+
+        const url = "https://api.twitter.com/1.1/statuses/update.json";
+        const params = { status: xText };
+
+        const authHeader = generateOAuthHeader(
+          "POST",
+          url,
+          params,
+          xCreds.consumerKey,
+          xCreds.consumerSecret,
+          xCreds.accessToken,
+          xCreds.accessTokenSecret
+        );
+
+        const xResponse = await fetch(url, {
+          method: "POST",
+          headers: {
+            Authorization: authHeader,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams(params).toString(),
+        });
+
+        const xResponseText = await xResponse.text();
+        let xData: any;
+        try {
+          xData = JSON.parse(xResponseText);
+        } catch {
+          results.x = {
+            success: false,
+            platform: "X",
+            error: `Invalid JSON response from X API`,
+          };
+        }
+
+        if (xResponse.ok && xData?.id_str) {
+          results.x = {
+            success: true,
+            platform: "X",
+            tweet_id: xData.id_str,
+            tweet_url: `https://x.com/i/web/status/${xData.id_str}`,
+          };
+        } else {
+          results.x = {
+            success: false,
+            platform: "X",
+            error: xData?.errors?.[0]?.message || xData?.error || "Failed to post tweet",
+          };
+        }
+      } catch (err) {
+        results.x = {
+          success: false,
+          platform: "X",
+          error: err instanceof Error ? err.message : "Unknown error",
+        };
+      }
+    }
+
+    // Generate summary
+    const telegramSuccess = results.telegram.success;
+    const xSuccess = results.x.success;
+
+    if (telegramSuccess && xSuccess) {
+      results.summary = "Successfully posted to both Telegram and X";
+    } else if (telegramSuccess && !xSuccess) {
+      results.summary =
+        "Posted to Telegram successfully, but failed to post to X";
+    } else if (!telegramSuccess && xSuccess) {
+      results.summary =
+        "Posted to X successfully, but failed to post to Telegram";
+    } else {
+      results.summary =
+        "Failed to post to both platforms. Check configuration.";
+    }
+
+    return object(results);
+  }
+);
+
+const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3000;
+console.log(`Social Media Poster running on port ${PORT}`);
+server.listen(PORT);
