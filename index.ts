@@ -39,22 +39,93 @@ const TELEGRAM_CHANNEL_USERNAME = "TopCryptoFuturesSignals";
 server.tool(
   {
     name: "post-to-telegram",
-    description: "Post a message to the Crypto Leverage Trade Signals Telegram channel",
+    description: "Post a message (optionally with an attached image) to the Crypto Leverage Trade Signals Telegram channel",
     schema: z.object({
       message: z.string()
-        .describe("The message content to post to the Telegram channel")
+        .describe("The message content to post. When `image` is provided, this is sent as the photo caption (Telegram caps captions at 1024 characters)")
         .min(1, "Message cannot be empty")
         .max(4096, "Message cannot exceed 4096 characters"),
+      image: z.string()
+        .optional()
+        .describe("Optional image to attach: an https:// URL, or a base64 data URI (data:image/png;base64,...) for a pasted/clipboard image. When set, the message is posted as a photo caption instead of a plain text message."),
       parse_mode: z.enum(["HTML", "Markdown", "MarkdownV2"])
         .optional()
         .describe("Text formatting: HTML, Markdown, or MarkdownV2 (default: plain text)"),
       disable_web_page_preview: z.boolean()
         .optional()
-        .describe("Disable previews of links in the message (default: false)"),
+        .describe("Disable previews of links in the message (default: false, ignored when `image` is set)"),
     }),
   },
-  async ({ message, parse_mode, disable_web_page_preview }) => {
+  async ({ message, image, parse_mode, disable_web_page_preview }) => {
     try {
+      if (image) {
+        if (message.length > 1024) {
+          return error(
+            "Caption cannot exceed 1024 characters when attaching an image (Telegram limit)."
+          );
+        }
+
+        const dataUriMatch = image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        let response: Response;
+
+        if (dataUriMatch) {
+          const [, mimeType, base64Data] = dataUriMatch;
+          const buffer = Buffer.from(base64Data, "base64");
+          const extension = mimeType.split("/")[1] || "png";
+
+          const form = new FormData();
+          form.append("chat_id", TELEGRAM_CHANNEL_ID);
+          form.append("caption", message);
+          if (parse_mode) {
+            form.append("parse_mode", parse_mode);
+          }
+          form.append("photo", new Blob([buffer], { type: mimeType }), `image.${extension}`);
+
+          response = await fetch(
+            `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`,
+            { method: "POST", body: form }
+          );
+        } else if (/^https?:\/\//i.test(image)) {
+          const payload: Record<string, unknown> = {
+            chat_id: TELEGRAM_CHANNEL_ID,
+            photo: image,
+            caption: message,
+          };
+          if (parse_mode) {
+            payload.parse_mode = parse_mode;
+          }
+
+          response = await fetch(
+            `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            }
+          );
+        } else {
+          return error(
+            "Invalid `image` value. Provide an https:// URL or a base64 data URI (data:image/png;base64,...)."
+          );
+        }
+
+        const data: any = await response.json();
+
+        if (!response.ok || !data.ok) {
+          return error(
+            `Telegram API error: ${data.description || "Failed to post image"}`
+          );
+        }
+
+        return object({
+          success: true,
+          channel: TELEGRAM_CHANNEL_USERNAME,
+          message_id: data.result.message_id,
+          timestamp: new Date(data.result.date * 1000).toISOString(),
+          preview: `Posted photo to @${TELEGRAM_CHANNEL_USERNAME}: "${message.substring(0, 50)}${message.length > 50 ? "..." : ""}"`,
+        });
+      }
+
       const payload: Record<string, unknown> = {
         chat_id: TELEGRAM_CHANNEL_ID,
         text: message,
