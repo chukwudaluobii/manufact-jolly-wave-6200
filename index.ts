@@ -5,6 +5,7 @@ import { createHmac } from "crypto";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
+import { renderScorecardPng } from "./src/scorecard";
 
 // Load environment variables from .env file
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -79,7 +80,7 @@ server.tool(
           if (parse_mode) {
             form.append("parse_mode", parse_mode);
           }
-          form.append("photo", new Blob([buffer], { type: mimeType }), `image.${extension}`);
+          form.append("photo", new Blob([new Uint8Array(buffer)], { type: mimeType }), `image.${extension}`);
 
           response = await fetch(
             `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`,
@@ -167,6 +168,97 @@ server.tool(
       const errorMsg =
         err instanceof Error ? err.message : "Unknown error occurred";
       return error(`Failed to post to Telegram: ${errorMsg}`);
+    }
+  }
+);
+
+// ============================================================
+// SCORECARD IMAGE POSTING TOOL
+// ============================================================
+
+const scorecardGateSchema = z.object({
+  id: z.string().describe('Gate identifier, e.g. "G1"'),
+  label: z.string().describe('Gate label, e.g. "HTF trend"'),
+  status: z.enum(["pass", "warn", "fail"]).describe("Gate outcome, colors the pill green/amber/red"),
+  note: z.string().optional().describe('Extra note appended to the pill, e.g. "(CPI Jul 14 → lev halved)"'),
+});
+
+const scorecardChecklistItemSchema = z.object({
+  label: z.string().describe("Checklist item text"),
+  checked: z.boolean().describe("Whether the item is satisfied (shown as a filled green check vs an empty box)"),
+});
+
+server.tool(
+  {
+    name: "post-scorecard-to-telegram",
+    description:
+      "Render a trading signal scorecard (symbol/side header, gate checks, checklist, entry/stop/TP price bar) as a PNG image and post it to the Crypto Leverage Trade Signals Telegram channel",
+    schema: z.object({
+      symbol: z.string().describe('Trading pair, e.g. "ETHUSD-PERP"'),
+      side: z.enum(["LONG", "SHORT"]),
+      setup: z.string().describe('Setup label, e.g. "Breakout retest"'),
+      leverage: z.string().describe('Leverage note, e.g. "3x (CPI-halved)"'),
+      badge: z.string().describe('Top-right status badge text, e.g. "PUBLISH · 6/8 · best pick"'),
+      badgeStatus: z.enum(["pass", "warn", "fail", "neutral"]).optional().describe("Badge color (default: pass/green)"),
+      gates: z.array(scorecardGateSchema).min(1).describe("Gate check pills shown below the header"),
+      checklist: z.array(scorecardChecklistItemSchema).min(1).describe("Checklist items shown in a 3-column grid"),
+      levels: z.object({
+        stop: z.number().describe("Stop-loss price"),
+        entryLow: z.number().describe("Entry zone lower bound"),
+        entryHigh: z.number().describe("Entry zone upper bound"),
+        last: z.number().describe("Last traded price"),
+        tp1: z.number().describe("Take-profit target 1"),
+        tp2: z.number().describe("Take-profit target 2"),
+        tp3: z.number().describe("Take-profit target 3"),
+      }),
+      footer: z.string().describe('Footer text, e.g. "Risk 1% · entry valid 48h (to Jul 13 ~18:30 UTC) · no TP1 in 5 daily candles → close · feed 18:12 UTC"'),
+      caption: z.string().max(1024).optional().describe("Optional Telegram caption (defaults to a short summary line)"),
+    }),
+  },
+  async ({ symbol, side, setup, leverage, badge, badgeStatus, gates, checklist, levels, footer, caption }) => {
+    try {
+      const png = await renderScorecardPng({
+        symbol,
+        side,
+        setup,
+        leverage,
+        badge,
+        badgeStatus,
+        gates,
+        checklist,
+        levels,
+        footer,
+      });
+
+      const form = new FormData();
+      form.append("chat_id", TELEGRAM_CHANNEL_ID);
+      form.append("caption", caption || `${symbol} · ${side} — ${setup}`);
+      form.append("photo", new Blob([new Uint8Array(png)], { type: "image/png" }), "scorecard.png");
+
+      const response = await fetch(
+        `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`,
+        { method: "POST", body: form }
+      );
+
+      const data: any = await response.json();
+
+      if (!response.ok || !data.ok) {
+        return error(
+          `Telegram API error: ${data.description || "Failed to post scorecard"}`
+        );
+      }
+
+      return object({
+        success: true,
+        channel: TELEGRAM_CHANNEL_USERNAME,
+        message_id: data.result.message_id,
+        timestamp: new Date(data.result.date * 1000).toISOString(),
+        preview: `Posted scorecard to @${TELEGRAM_CHANNEL_USERNAME}: "${symbol} · ${side}"`,
+      });
+    } catch (err) {
+      const errorMsg =
+        err instanceof Error ? err.message : "Unknown error occurred";
+      return error(`Failed to post scorecard to Telegram: ${errorMsg}`);
     }
   }
 );

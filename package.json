@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@resvg/resvg-js": "^2.6.2",
+    "dejavu-fonts-ttf": "^2.37.3",
     "mcp-use": "latest",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
