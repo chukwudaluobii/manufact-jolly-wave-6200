@@ -6,6 +6,8 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import { renderScorecardPng } from "./src/scorecard";
+import { registerDriveTools } from "./src/drive";
+import { registerSheetsTools } from "./src/sheets";
 
 // Load environment variables from .env file
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -631,6 +633,18 @@ server.tool(
     return object(results);
   }
 );
+
+// ============================================================
+// GOOGLE DRIVE TOOLS
+// ============================================================
+
+registerDriveTools(server);
+
+// ============================================================
+// GOOGLE SHEETS TOOLS
+// ============================================================
+
+registerSheetsTools(server);
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3000;
 console.log(`Social Media Poster running on port ${PORT}`);
